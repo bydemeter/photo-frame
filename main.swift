@@ -349,6 +349,9 @@ final class HoverOverlay: NSView {
         heart = HoverButton(symbol: "heart", target: self, action: #selector(tapHeart))
         trash = HoverButton(symbol: "trash", target: self, action: #selector(tapTrash))
         trash.toolTip = "Delete this photo…"
+        for (b, name) in [(prev!, "Previous photo"), (pause!, "Pause"), (next!, "Next photo"), (heart!, "Favorite"), (trash!, "Delete photo")] {
+            b.setAccessibilityLabel(name)
+        }
         for b in [trash!, heart!, prev!, pause!, next!] { addSubview(b) }
         alphaValue = 0
     }
@@ -356,6 +359,7 @@ final class HoverOverlay: NSView {
 
     /// Only the buttons take clicks; everything else falls through to the frame (drag, double-click, menu).
     override func hitTest(_ point: NSPoint) -> NSView? {
+        guard alphaValue > 0.5, !isHidden else { return nil }   // invisible controls never take clicks
         let v = super.hitTest(point)
         return v is HoverButton ? v : nil
     }
@@ -514,7 +518,8 @@ final class FrameView: NSView {
         let show = on && hoverEnabled && label.isHidden
         if show && overlay.alphaValue < 0.05 { overlay.shownAt = Date() }
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = show ? 0.22 : 0.35
+            ctx.duration = show ? 0.25 : 0.4
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
             overlay.animator().alphaValue = show ? 1 : 0
         }
         onHover?(on)
@@ -608,6 +613,23 @@ final class FrameView: NSView {
             outgoing.add(out, forKey: "fadeOut")
             CATransaction.commit()
         }
+    }
+
+    /// Turn the slow drift off right away: glide from wherever it is back to the still photo.
+    func stopDrift() {
+        let l = layersAB[active]
+        guard l.animation(forKey: "drift") != nil else { return }
+        let now = l.presentation()?.transform ?? CATransform3DIdentity
+        l.removeAnimation(forKey: "drift")
+        let a = CABasicAnimation(keyPath: "transform")
+        a.fromValue = NSValue(caTransform3D: now)
+        a.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        a.duration = 1.2
+        a.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        l.transform = CATransform3DIdentity
+        l.add(a, forKey: "settle")
+        CATransaction.commit()
     }
 
     /// Same photo, sharper decode (after a resize): swap pixels without any visible transition.
@@ -929,6 +951,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applyFrame(_ f: NSRect) {
+        // the user is holding the frame (dragging it): don't pull it out from under them — next photo fixes the shape
+        if NSEvent.pressedMouseButtons & 1 != 0, panel.frame.contains(NSEvent.mouseLocation) { return }
         lockedAspect = Settings.adapt ? f.width / f.height : nil
         let c = panel.frame
         guard abs(f.width - c.width) > 1 || abs(f.height - c.height) > 1 || abs(f.minX - c.minX) > 1 || abs(f.minY - c.minY) > 1 else { return }
@@ -1065,12 +1089,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard st == .authorized || st == .limited else { return }
             playlist.setAssets(Playlist.fetch(source: src))
             if wasEmpty, playlist.count > 0 { step(1) }
+            if playlist.count == 0 { showEmptyState() }
             restartTimerIfNeeded()
         } else {
             Playlist.scan(Settings.folders) { [weak self] files in
                 guard let self, id == self.loadID else { return }
                 self.playlist.setFiles(files)
                 if wasEmpty, self.playlist.count > 0 { self.step(1) }
+                if self.playlist.count == 0 { self.showEmptyState() }
                 self.restartTimerIfNeeded()
             }
         }
@@ -1336,6 +1362,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func confirmDelete() {
         guard let item = shownItem else { return }          // pin the exact photo that's on screen right now
         let thumb = frameView.currentImage
+        generation += 1                                     // drop any photo still loading, so nothing changes behind the question
+        cancelPhotoRequest()
 
         // freeze the slideshow while the question is open
         let wasPaused = paused
@@ -1578,7 +1606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         step(0, reshape: true)
     }
     @objc func setFill(_ s: NSMenuItem) { Settings.fill = s.tag == 1; applyAppearance(); step(0) }
-    @objc func toggleDrift() { Settings.drift.toggle() }   // applies from the next photo
+    @objc func toggleDrift() {
+        Settings.drift.toggle()
+        if !Settings.drift { frameView.stopDrift() }   // turning on starts with the next photo
+    }
     @objc func toggleHoverDetails() { Settings.hoverDetails.toggle(); applyAppearance() }
     @objc func setDimMode(_ s: NSMenuItem) { Settings.dimMode = s.tag; updateDim(animated: true) }
     @objc func toggleOnTop() { Settings.onTop.toggle(); applyAppearance() }

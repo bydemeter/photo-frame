@@ -90,7 +90,7 @@ The app icon is drawn in code ([`makeicon.swift`](makeicon.swift)).
 | Resize | Drag an edge or corner (it keeps the photo's shape) |
 | Next photo | Double-click, or hover and press › |
 | All settings | Right-click the frame |
-| Add photos | Drop images or folders onto the frame |
+| Show a folder | Drop it onto the frame |
 
 ## Privacy
 
