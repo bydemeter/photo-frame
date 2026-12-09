@@ -1,0 +1,5 @@
+# build output
+*.app/
+*.dmg
+AppIcon.iconset/
+.DS_Store
