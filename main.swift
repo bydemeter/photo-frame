@@ -506,8 +506,7 @@ final class FrameView: NSView {
     var onResize: ((ResizeEdge) -> Void)?
     /// Edge/corner under the pointer that a drag would resize ([] = none).
     private(set) var resizeZone: ResizeEdge = []
-    var isResizing = false { didSet { updateGrip() } }
-    private let grip = CAShapeLayer()                 // small white bracket/bar showing where you can resize
+    var isResizing = false
     private let handles: [ResizeHandle] = [[.top, .left], [.top, .right], [.bottom, .left], [.bottom, .right],
                                            .top, .bottom, .left, .right].map { ResizeHandle($0) }
 
@@ -547,18 +546,6 @@ final class FrameView: NSView {
         overlay.onTrash = { [weak self] in self?.onDelete?() }
         addSubview(overlay)
 
-        grip.fillColor = nil
-        grip.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
-        grip.lineWidth = 3.5
-        grip.lineCap = .round
-        grip.lineJoin = .round
-        grip.shadowColor = NSColor.black.cgColor
-        grip.shadowOpacity = 0.45
-        grip.shadowRadius = 2.5
-        grip.shadowOffset = .zero
-        grip.opacity = 0
-        grip.zPosition = 10
-        layer!.addSublayer(grip)
         for h in handles { addSubview(h) }               // on top of everything else
 
         label.alignment = .center
@@ -633,56 +620,9 @@ final class FrameView: NSView {
     }
 
     private func setZone(_ z: ResizeEdge) {
-        if z != resizeZone {
-            resizeZone = z
-            updateGrip()
-        }
+        resizeZone = z
         // set every move: the system may have changed it in between
         if z.isEmpty { if NSCursor.current != NSCursor.arrow { NSCursor.arrow.set() } } else { z.cursor.set() }
-    }
-
-    private func updateGripPathOnly() {
-        let keep = grip.opacity
-        updateGrip()
-        grip.removeAnimation(forKey: "fade")
-        grip.opacity = keep
-    }
-
-    /// Bracket in the corner / short bar on the edge, just inside the frame.
-    private func updateGrip() {
-        let z = resizeZone
-        let on = !z.isEmpty
-        if on {
-            let b = bounds, m: CGFloat = 6, arm: CGFloat = 15, bar: CGFloat = 34
-            let p = CGMutablePath()
-            if z.isCorner {
-                let x = z.contains(.left) ? b.minX + m : b.maxX - m
-                let y = z.contains(.bottom) ? b.minY + m : b.maxY - m
-                let sx: CGFloat = z.contains(.left) ? 1 : -1, sy: CGFloat = z.contains(.bottom) ? 1 : -1
-                p.move(to: CGPoint(x: x + sx * arm, y: y))
-                p.addLine(to: CGPoint(x: x, y: y))
-                p.addLine(to: CGPoint(x: x, y: y + sy * arm))
-            } else if z.contains(.left) || z.contains(.right) {
-                let x = z.contains(.left) ? b.minX + m : b.maxX - m
-                p.move(to: CGPoint(x: x, y: b.midY - bar / 2)); p.addLine(to: CGPoint(x: x, y: b.midY + bar / 2))
-            } else {
-                let y = z.contains(.bottom) ? b.minY + m : b.maxY - m
-                p.move(to: CGPoint(x: b.midX - bar / 2, y: y)); p.addLine(to: CGPoint(x: b.midX + bar / 2, y: y))
-            }
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            grip.frame = b
-            grip.path = p
-            CATransaction.commit()
-        }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = grip.presentation()?.opacity ?? grip.opacity
-        fade.toValue = on ? 1 : 0
-        fade.duration = on ? 0.15 : 0.25
-        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        grip.opacity = on ? 1 : 0
-        grip.add(fade, forKey: "fade")
-        CATransaction.commit()
     }
 
     func setHover(_ on: Bool) {
@@ -697,6 +637,7 @@ final class FrameView: NSView {
         onHover?(on)
     }
 
+
     override func layout() {
         super.layout()
         let r = bounds.insetBy(dx: inset, dy: inset)
@@ -704,7 +645,6 @@ final class FrameView: NSView {
         overlay.frame = r
         dimView.frame = bounds
         layoutHandles()
-        if !resizeZone.isEmpty { updateGripPathOnly() }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let scale = window?.backingScaleFactor ?? 2
         for l in layersAB { l.frame = photoView.bounds; l.contentsScale = scale }
@@ -718,10 +658,6 @@ final class FrameView: NSView {
         inset = s.inset
         layer!.backgroundColor = s.color.cgColor
         layer!.cornerRadius = s.radius
-        // resize handle: dark on light mats, white on dark mats / over the photo
-        let light = (s.color.usingColorSpace(.deviceRGB)?.brightnessComponent ?? 0) > 0.6
-        grip.strokeColor = (light ? NSColor.black.withAlphaComponent(0.45) : NSColor.white.withAlphaComponent(0.95)).cgColor
-        grip.shadowOpacity = light ? 0 : 0.45
         let inner: CGFloat = s.inset > 0 ? 2 : s.radius
         photoView.layer!.cornerRadius = inner
         overlay.layer!.cornerRadius = inner
@@ -1024,7 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func buildWindow() {
         let size = AppDelegate.defaultSize
         panel = FramePanel(contentRect: NSRect(origin: .zero, size: size),
-                           styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                           styleMask: [.borderless, .nonactivatingPanel],
                            backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -1125,15 +1061,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let maxW = z.contains(.left) ? f0.maxX - vis.minX : z.contains(.right) ? vis.maxX - f0.minX : vis.width
         let maxH = z.contains(.bottom) ? f0.maxY - vis.minY : z.contains(.top) ? vis.maxY - f0.minY : vis.height
 
-        while let e = panel.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture, inMode: .eventTracking, dequeue: true),
-              e.type == .leftMouseDragged {
+        let diag = f0.width * f0.width + f0.height * f0.height
+        var last = f0
+        var done = false
+        while !done, let first = panel.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture, inMode: .eventTracking, dequeue: true) {
+            // catch up: only the newest pointer position matters, so the frame never lags behind
+            var e = first
+            while e.type == .leftMouseDragged,
+                  let more = panel.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantPast, inMode: .eventTracking, dequeue: true) { e = more }
+            if e.type == .leftMouseUp { done = true }
             let m = NSEvent.mouseLocation
             let dx = m.x - start.x, dy = m.y - start.y
             var w = f0.width + (z.contains(.right) ? dx : z.contains(.left) ? -dx : 0)
             var h = f0.height + (z.contains(.top) ? dy : z.contains(.bottom) ? -dy : 0)
             if let a = aspect {
-                if horiz && vert {             // corner: follow whichever way the pointer moved more
-                    if abs(w / f0.width - 1) >= abs(h / f0.height - 1) { h = w / a } else { w = h * a }
+                if horiz && vert {             // corner: project the pointer onto the frame's diagonal — no jumps
+                    let k = (w * f0.width + h * f0.height) / diag
+                    w = f0.width * k; h = f0.height * k
                 } else if horiz { h = w / a } else { w = h * a }
                 let grow = max(minW / w, minH / h, 1)
                 w *= grow; h *= grow
@@ -1143,10 +1087,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 w = min(max(w, minW), maxW); h = min(max(h, minH), maxH)
             }
             w = w.rounded(); h = h.rounded()
-            var x = f0.minX, y = f0.minY
-            if z.contains(.left) { x = f0.maxX - w } else if !z.contains(.right) { x = f0.midX - w / 2 }
-            if z.contains(.bottom) { y = f0.maxY - h } else if !z.contains(.top) { y = f0.midY - h / 2 }
-            panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(), width: w, height: h), display: true)
+            // the fixed edges stay exactly where they were (no 1-px wobble)
+            let x = z.contains(.left) ? f0.maxX - w : z.contains(.right) ? f0.minX : (f0.midX - w / 2).rounded()
+            let y = z.contains(.bottom) ? f0.maxY - h : z.contains(.top) ? f0.minY : (f0.midY - h / 2).rounded()
+            let f = NSRect(x: x, y: y, width: w, height: h)
+            if f != last {
+                CATransaction.begin(); CATransaction.setDisableActions(true)   // photo follows the frame, no lag
+                panel.setFrame(f, display: true)
+                CATransaction.commit()
+                last = f
+            }
             z.cursor.set()
         }
 
