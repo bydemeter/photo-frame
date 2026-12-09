@@ -1,6 +1,7 @@
 import AppKit
 import CoreLocation
 import ImageIO
+import MapKit
 import Photos
 import ServiceManagement
 
@@ -792,6 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var dimTimer: Timer?
     var paused = false
     var screensAsleep = false
+    var menuOpen = false                 // the slideshow holds still while the menu is open
     var generation = 0
     var photoRequest = PHInvalidImageRequestID
     var lastChange = Date.distantPast
@@ -805,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     // the photo currently on screen (not the one being loaded)
     var shownItem: Item?
     var shownInfo: PhotoInfo?
-    let geocoder = CLGeocoder()
+    var geocoding = false                // one place lookup at a time
     var placeCache: [String: String] = [:]
 
     static let emptyFolders = "Drop a folder here\nor right-click → Photo Source"
@@ -1008,6 +1010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.screensAsleep = false
             self?.updateDim(animated: false)
+            self?.scheduleDimBoundary()
             self?.refreshIfStale()
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main) { [weak self] _ in
@@ -1018,12 +1021,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard let self else { return }
             if !self.isOnScreen(self.panel.frame) { self.placeDefault() }
         }
+        NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+            self?.updateDim(animated: true); self?.scheduleDimBoundary()
+        }
         NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
             if Settings.source == "photos:onthisday" { self?.reload() }
         }
         DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self?.updateDim(animated: true) }
         }
+        scheduleDimBoundary()
         let t = Timer(timeInterval: 300, repeats: true) { [weak self] _ in self?.updateDim(animated: true) }
         t.tolerance = 60
         RunLoop.main.add(t, forMode: .common)
@@ -1034,7 +1041,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     /// Photo changes pause while the screen sleeps; catch up on wake or when the frame comes back into view.
     func refreshIfStale() {
-        if isVisibleNow, !paused, playlist.count > 1, Date().timeIntervalSince(lastChange) >= Settings.interval { step(1) }
+        if isVisibleNow, !paused, !menuOpen, playlist.count > 1, Date().timeIntervalSince(lastChange) >= Settings.interval { step(1) }
+    }
+
+    var dimBoundaryTimer: Timer?
+
+    /// A one-off timer for the next 8 pm or 7 am, so evening dimming starts right on time.
+    func scheduleDimBoundary() {
+        dimBoundaryTimer?.invalidate()
+        let cal = Calendar.current, now = Date()
+        let next = [20, 7].compactMap {
+            cal.nextDate(after: now, matching: DateComponents(hour: $0, minute: 0, second: 0), matchingPolicy: .nextTime)
+        }.min()
+        guard let next else { return }
+        let t = Timer(fire: next.addingTimeInterval(1), interval: 0, repeats: false) { [weak self] _ in
+            self?.updateDim(animated: true)
+            self?.scheduleDimBoundary()
+        }
+        t.tolerance = 2
+        RunLoop.main.add(t, forMode: .common)
+        dimBoundaryTimer = t
     }
 
     /// Softly dims the frame at night so it's never the brightest thing on the desk.
@@ -1183,7 +1209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.frameView.replace(img)
                 } else {
                     self.lastChange = Date()
-                    self.frameView.show(img, drift: Settings.drift, driftDuration: min(max(Settings.interval + 1, 10), 45))
+                    self.frameView.show(img, drift: Settings.drift && Settings.fill, driftDuration: min(max(Settings.interval + 1, 10), 45))
                 }
                 self.shownItem = item
                 self.shownInfo = info
@@ -1236,7 +1262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         timer = nil
         guard !paused, playlist.count > 1 else { return }
         let t = Timer(timeInterval: Settings.interval, repeats: true) { [weak self] _ in
-            guard let self, self.isVisibleNow else { return }
+            guard let self, self.isVisibleNow, !self.menuOpen else { return }
             if Date().timeIntervalSince(self.lastRefresh) > 6 * 3600 { self.refreshSource() }
             self.step(1)
         }
@@ -1282,14 +1308,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let key = String(format: "%.2f,%.2f", c.latitude, c.longitude)
             if let cached = placeCache[key] {
                 place = cached.isEmpty ? nil : cached
-            } else if lookUpPlace, !geocoder.isGeocoding {
-                geocoder.reverseGeocodeLocation(CLLocation(latitude: c.latitude, longitude: c.longitude)) { [weak self] marks, _ in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        let pm = marks?.first
-                        self.placeCache[key] = pm?.locality ?? pm?.administrativeArea ?? pm?.country ?? ""
-                        self.updateCaption(lookUpPlace: false)
-                    }
+            } else if lookUpPlace, !geocoding {
+                geocoding = true
+                AppDelegate.placeName(for: CLLocation(latitude: c.latitude, longitude: c.longitude)) { [weak self] name in
+                    guard let self else { return }
+                    self.geocoding = false
+                    if let name { self.placeCache[key] = name }   // nil = lookup failed (offline…): try again next hover
+                    // the photo may have changed meanwhile — look up whatever is on screen now
+                    self.updateCaption(lookUpPlace: self.frameView.hovering && name != nil)
                 }
             }
         }
@@ -1297,6 +1323,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             frameView.setCaption(info.name, nil)
         } else {
             frameView.setCaption(place ?? when, place == nil ? nil : when)   // place on top, date below
+        }
+    }
+
+    /// City (or region / country) for a location; "" when there's no name, nil when the lookup failed. Main thread.
+    static func placeName(for loc: CLLocation, done: @escaping (String?) -> Void) {
+        if #available(macOS 26, *) {
+            guard let req = MKReverseGeocodingRequest(location: loc) else { done(nil); return }
+            req.getMapItems { items, error in
+                let r = items?.first?.addressRepresentations
+                let name = r?.cityName ?? r?.regionName
+                DispatchQueue.main.async { done(error != nil && items == nil ? nil : (name ?? "")) }
+            }
+        } else {
+            legacyPlaceName(for: loc, done: done)
+        }
+    }
+
+    @available(macOS, deprecated: 26)
+    private static func legacyPlaceName(for loc: CLLocation, done: @escaping (String?) -> Void) {
+        CLGeocoder().reverseGeocodeLocation(loc) { marks, error in
+            let pm = marks?.first
+            let name = pm?.locality ?? pm?.administrativeArea ?? pm?.country
+            DispatchQueue.main.async { done(error != nil && marks == nil ? nil : (name ?? "")) }
         }
     }
 
@@ -1484,6 +1533,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         i.submenu = sub
     }
 
+    func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+        // if a change was due while the menu was open, catch up a moment after it closes
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refreshIfStale() }
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
@@ -1605,7 +1661,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Settings.baseArea = Double(baseArea)
         step(0, reshape: true)
     }
-    @objc func setFill(_ s: NSMenuItem) { Settings.fill = s.tag == 1; applyAppearance(); step(0) }
+    @objc func setFill(_ s: NSMenuItem) {
+        Settings.fill = s.tag == 1
+        if !Settings.fill { frameView.stopDrift() }   // the whole photo stays whole: no zoom
+        applyAppearance()
+        step(0)
+    }
     @objc func toggleDrift() {
         Settings.drift.toggle()
         if !Settings.drift { frameView.stopDrift() }   // turning on starts with the next photo
