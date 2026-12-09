@@ -63,7 +63,7 @@ Just a frame on the desktop that behaves like a real one.
 
 ## Install
 
-1. Download **Photo Frame.dmg** from [Releases](../../releases/latest) and drag the app to Applications.
+1. Download **Photo-Frame-1.0.dmg** from [Releases](../../releases/latest) and drag the app to Applications.
 2. The first time, right-click the app and choose **Open**. The app is not notarized, so macOS asks once.
 3. Right-click the frame, then choose **Photo Source** to pick a folder or your Photos library.
 
