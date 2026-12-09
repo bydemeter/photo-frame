@@ -441,6 +441,50 @@ final class HoverOverlay: NSView {
     }
 }
 
+/// Which edges a resize drag moves.
+struct ResizeEdge: OptionSet, Equatable {
+    let rawValue: Int
+    static let top = ResizeEdge(rawValue: 1), left = ResizeEdge(rawValue: 2)
+    static let bottom = ResizeEdge(rawValue: 4), right = ResizeEdge(rawValue: 8)
+    var isCorner: Bool { (contains(.left) || contains(.right)) && (contains(.top) || contains(.bottom)) }
+
+    /// The system's own window-resize cursor for this edge or corner.
+    var cursor: NSCursor {
+        if #available(macOS 15, *) {
+            let pos: NSCursor.FrameResizePosition
+            switch self {
+            case [.top, .left]: pos = .topLeft
+            case [.top, .right]: pos = .topRight
+            case [.bottom, .left]: pos = .bottomLeft
+            case [.bottom, .right]: pos = .bottomRight
+            case .top: pos = .top
+            case .bottom: pos = .bottom
+            case .left: pos = .left
+            default: pos = .right
+            }
+            return NSCursor.frameResize(position: pos, directions: .all)
+        }
+        if isCorner { return .crosshair }
+        return contains(.left) || contains(.right) ? .resizeLeftRight : .resizeUpDown
+    }
+}
+
+/// Thin invisible strip along an edge (or a square in a corner) that resizes the frame when dragged.
+/// It's its own view so macOS knows this area never moves the window.
+final class ResizeHandle: NSView {
+    let edge: ResizeEdge
+    init(_ edge: ResizeEdge) { self.edge = edge; super.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError() }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let fv = superview as? FrameView, frame.contains(point) else { return nil }
+        if fv.overlay.hitTest(point) is HoverButton { return nil }   // the hover buttons always win
+        return self
+    }
+    override func mouseDown(with event: NSEvent) { (superview as? FrameView)?.beginResize(edge) }
+}
+
 final class FrameView: NSView {
     let photoView = PassthroughView()                 // clipped photo area inside the mat
     private let layersAB = [CALayer(), CALayer()]     // two layers → true crossfade, each drifts on its own
@@ -459,6 +503,13 @@ final class FrameView: NSView {
     var onFavorite: (() -> Void)?
     var onDelete: (() -> Void)?
     var onHover: ((Bool) -> Void)?
+    var onResize: ((ResizeEdge) -> Void)?
+    /// Edge/corner under the pointer that a drag would resize ([] = none).
+    private(set) var resizeZone: ResizeEdge = []
+    var isResizing = false { didSet { updateGrip() } }
+    private let grip = CAShapeLayer()                 // small white bracket/bar showing where you can resize
+    private let handles: [ResizeHandle] = [[.top, .left], [.top, .right], [.bottom, .left], [.bottom, .right],
+                                           .top, .bottom, .left, .right].map { ResizeHandle($0) }
 
     /// The photo currently on screen (for the delete confirmation thumbnail).
     var currentImage: CGImage? {
@@ -467,7 +518,7 @@ final class FrameView: NSView {
     }
 
     override var acceptsFirstResponder: Bool { true }
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { true }   // fixed: macOS caches the draggable area
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame: NSRect) {
@@ -496,6 +547,20 @@ final class FrameView: NSView {
         overlay.onTrash = { [weak self] in self?.onDelete?() }
         addSubview(overlay)
 
+        grip.fillColor = nil
+        grip.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        grip.lineWidth = 3.5
+        grip.lineCap = .round
+        grip.lineJoin = .round
+        grip.shadowColor = NSColor.black.cgColor
+        grip.shadowOpacity = 0.45
+        grip.shadowRadius = 2.5
+        grip.shadowOffset = .zero
+        grip.opacity = 0
+        grip.zPosition = 10
+        layer!.addSublayer(grip)
+        for h in handles { addSubview(h) }               // on top of everything else
+
         label.alignment = .center
         label.textColor = NSColor(white: 0.55, alpha: 1)
         label.font = .systemFont(ofSize: 13, weight: .regular)
@@ -508,11 +573,117 @@ final class FrameView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
     }
 
-    override func mouseEntered(with event: NSEvent) { setHover(true) }
-    override func mouseExited(with event: NSEvent) { setHover(false) }
+    override func mouseEntered(with event: NSEvent) { setHover(true); updateZone(event) }
+    override func mouseExited(with event: NSEvent) {
+        setHover(false)
+        if !isResizing { setZone([]) }
+    }
+    override func mouseMoved(with event: NSEvent) { updateZone(event) }
+
+    // MARK: resize handles
+
+    /// Edge band and corner squares (in points) where a drag resizes instead of moving the frame.
+    static let edgeBand: CGFloat = 10, cornerSize: CGFloat = 24
+
+    func zone(at p: NSPoint) -> ResizeEdge {
+        let b = bounds
+        guard b.contains(p) else { return [] }
+        // the hover buttons always win
+        if let hit = overlay.hitTest(convert(p, to: overlay.superview)), hit is HoverButton { return [] }
+        let l = p.x - b.minX, r = b.maxX - p.x, bo = p.y - b.minY, t = b.maxY - p.y
+        let c = min(FrameView.cornerSize, b.width / 4, b.height / 4)
+        if min(l, r) < c && min(bo, t) < c {
+            return [l < r ? .left : .right, bo < t ? .bottom : .top]
+        }
+        var z: ResizeEdge = []
+        if l < FrameView.edgeBand { z.insert(.left) } else if r < FrameView.edgeBand { z.insert(.right) }
+        if bo < FrameView.edgeBand { z.insert(.bottom) } else if t < FrameView.edgeBand { z.insert(.top) }
+        return z
+    }
+
+    private func updateZone(_ event: NSEvent) {
+        guard !isResizing else { return }
+        setZone(zone(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    func clearResizeZone() { setZone([]) }
+
+    func beginResize(_ edge: ResizeEdge) {
+        setZone(edge)
+        onResize?(edge)
+    }
+
+    /// Same geometry as zone(at:): corner squares, and edge bands between them.
+    private func layoutHandles() {
+        let b = bounds, e = FrameView.edgeBand
+        let c = min(FrameView.cornerSize, b.width / 4, b.height / 4)
+        for h in handles {
+            let z = h.edge
+            if z.isCorner {
+                h.frame = NSRect(x: z.contains(.left) ? 0 : b.width - c, y: z.contains(.bottom) ? 0 : b.height - c, width: c, height: c)
+            } else if z == .left || z == .right {
+                h.frame = NSRect(x: z == .left ? 0 : b.width - e, y: c, width: e, height: max(b.height - 2 * c, 0))
+            } else {
+                h.frame = NSRect(x: c, y: z == .bottom ? 0 : b.height - e, width: max(b.width - 2 * c, 0), height: e)
+            }
+        }
+    }
+
+    private func setZone(_ z: ResizeEdge) {
+        if z != resizeZone {
+            resizeZone = z
+            updateGrip()
+        }
+        // set every move: the system may have changed it in between
+        if z.isEmpty { if NSCursor.current != NSCursor.arrow { NSCursor.arrow.set() } } else { z.cursor.set() }
+    }
+
+    private func updateGripPathOnly() {
+        let keep = grip.opacity
+        updateGrip()
+        grip.removeAnimation(forKey: "fade")
+        grip.opacity = keep
+    }
+
+    /// Bracket in the corner / short bar on the edge, just inside the frame.
+    private func updateGrip() {
+        let z = resizeZone
+        let on = !z.isEmpty
+        if on {
+            let b = bounds, m: CGFloat = 6, arm: CGFloat = 15, bar: CGFloat = 34
+            let p = CGMutablePath()
+            if z.isCorner {
+                let x = z.contains(.left) ? b.minX + m : b.maxX - m
+                let y = z.contains(.bottom) ? b.minY + m : b.maxY - m
+                let sx: CGFloat = z.contains(.left) ? 1 : -1, sy: CGFloat = z.contains(.bottom) ? 1 : -1
+                p.move(to: CGPoint(x: x + sx * arm, y: y))
+                p.addLine(to: CGPoint(x: x, y: y))
+                p.addLine(to: CGPoint(x: x, y: y + sy * arm))
+            } else if z.contains(.left) || z.contains(.right) {
+                let x = z.contains(.left) ? b.minX + m : b.maxX - m
+                p.move(to: CGPoint(x: x, y: b.midY - bar / 2)); p.addLine(to: CGPoint(x: x, y: b.midY + bar / 2))
+            } else {
+                let y = z.contains(.bottom) ? b.minY + m : b.maxY - m
+                p.move(to: CGPoint(x: b.midX - bar / 2, y: y)); p.addLine(to: CGPoint(x: b.midX + bar / 2, y: y))
+            }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            grip.frame = b
+            grip.path = p
+            CATransaction.commit()
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = grip.presentation()?.opacity ?? grip.opacity
+        fade.toValue = on ? 1 : 0
+        fade.duration = on ? 0.15 : 0.25
+        fade.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        grip.opacity = on ? 1 : 0
+        grip.add(fade, forKey: "fade")
+        CATransaction.commit()
+    }
 
     func setHover(_ on: Bool) {
         hovering = on
@@ -532,6 +703,8 @@ final class FrameView: NSView {
         photoView.frame = r
         overlay.frame = r
         dimView.frame = bounds
+        layoutHandles()
+        if !resizeZone.isEmpty { updateGripPathOnly() }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let scale = window?.backingScaleFactor ?? 2
         for l in layersAB { l.frame = photoView.bounds; l.contentsScale = scale }
@@ -545,6 +718,10 @@ final class FrameView: NSView {
         inset = s.inset
         layer!.backgroundColor = s.color.cgColor
         layer!.cornerRadius = s.radius
+        // resize handle: dark on light mats, white on dark mats / over the photo
+        let light = (s.color.usingColorSpace(.deviceRGB)?.brightnessComponent ?? 0) > 0.6
+        grip.strokeColor = (light ? NSColor.black.withAlphaComponent(0.45) : NSColor.white.withAlphaComponent(0.95)).cgColor
+        grip.shadowOpacity = light ? 0 : 0.45
         let inner: CGFloat = s.inset > 0 ? 2 : s.radius
         photoView.layer!.cornerRadius = inner
         overlay.layer!.cornerRadius = inner
@@ -793,7 +970,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var dimTimer: Timer?
     var paused = false
     var screensAsleep = false
-    var menuOpen = false                 // the slideshow holds still while the menu is open
+    var menuOpen = false
+    var resizing = false                 // the user is dragging an edge/corner                 // the slideshow holds still while the menu is open
     var generation = 0
     var photoRequest = PHInvalidImageRequestID
     var lastChange = Date.distantPast
@@ -855,6 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 160, height: 120)
+        panel.acceptsMouseMovedEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.delegate = self
 
@@ -864,6 +1043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         frameView.onDrop = { [weak self] urls in self?.setFolders(urls) }
         frameView.onFavorite = { [weak self] in self?.toggleFavorite() }
         frameView.onDelete = { [weak self] in self?.confirmDelete() }
+        frameView.onResize = { [weak self] z in self?.resize(from: z) }
         frameView.onHover = { [weak self] on in if on { self?.updateCaption(lookUpPlace: true) } }
         frameView.menu = menu
         panel.contentView = frameView
@@ -921,10 +1101,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     /// The user finished dragging an edge: remember that size and re-decode the photo sharply for it.
-    func windowDidEndLiveResize(_ notification: Notification) {
+    func windowDidEndLiveResize(_ notification: Notification) { finishResize() }
+
+    func finishResize() {
         baseArea = max(photoArea(panel.frame), 40_000)
         Settings.baseArea = Double(baseArea)
+        saveFrameNow()
         step(0, reshape: false)
+    }
+
+    /// Drag-to-resize from an edge or corner. Keeps the photo's shape (when the frame adapts to photos),
+    /// holds the opposite edge still, and stays within the screen.
+    func resize(from z: ResizeEdge) {
+        resizing = true
+        frameView.isResizing = true
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; frameView.overlay.animator().alphaValue = 0 }   // controls step aside
+        let start = NSEvent.mouseLocation, f0 = panel.frame
+        let aspect: CGFloat? = Settings.adapt ? f0.width / f0.height : nil
+        let vis = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5)
+        let minW = panel.minSize.width, minH = panel.minSize.height
+        let horiz = z.contains(.left) || z.contains(.right), vert = z.contains(.top) || z.contains(.bottom)
+        // room to grow before hitting the screen edge on the moving side(s)
+        let maxW = z.contains(.left) ? f0.maxX - vis.minX : z.contains(.right) ? vis.maxX - f0.minX : vis.width
+        let maxH = z.contains(.bottom) ? f0.maxY - vis.minY : z.contains(.top) ? vis.maxY - f0.minY : vis.height
+
+        while let e = panel.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture, inMode: .eventTracking, dequeue: true),
+              e.type == .leftMouseDragged {
+            let m = NSEvent.mouseLocation
+            let dx = m.x - start.x, dy = m.y - start.y
+            var w = f0.width + (z.contains(.right) ? dx : z.contains(.left) ? -dx : 0)
+            var h = f0.height + (z.contains(.top) ? dy : z.contains(.bottom) ? -dy : 0)
+            if let a = aspect {
+                if horiz && vert {             // corner: follow whichever way the pointer moved more
+                    if abs(w / f0.width - 1) >= abs(h / f0.height - 1) { h = w / a } else { w = h * a }
+                } else if horiz { h = w / a } else { w = h * a }
+                let grow = max(minW / w, minH / h, 1)
+                w *= grow; h *= grow
+                let shrink = min(maxW / w, maxH / h, 1)
+                w *= shrink; h *= shrink
+            } else {
+                w = min(max(w, minW), maxW); h = min(max(h, minH), maxH)
+            }
+            w = w.rounded(); h = h.rounded()
+            var x = f0.minX, y = f0.minY
+            if z.contains(.left) { x = f0.maxX - w } else if !z.contains(.right) { x = f0.midX - w / 2 }
+            if z.contains(.bottom) { y = f0.maxY - h } else if !z.contains(.top) { y = f0.midY - h / 2 }
+            panel.setFrame(NSRect(x: x.rounded(), y: y.rounded(), width: w, height: h), display: true)
+            z.cursor.set()
+        }
+
+        resizing = false
+        frameView.isResizing = false
+        lockedAspect = Settings.adapt ? panel.frame.width / panel.frame.height : nil
+        let inside = panel.frame.contains(NSEvent.mouseLocation)
+        frameView.setHover(inside)
+        if !inside { frameView.clearResizeZone() }
+        finishResize()
     }
 
     func photoArea(_ f: NSRect) -> CGFloat {
@@ -954,7 +1186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applyFrame(_ f: NSRect) {
         // the user is holding the frame (dragging it): don't pull it out from under them — next photo fixes the shape
-        if NSEvent.pressedMouseButtons & 1 != 0, panel.frame.contains(NSEvent.mouseLocation) { return }
+        if resizing || (NSEvent.pressedMouseButtons & 1 != 0 && panel.frame.contains(NSEvent.mouseLocation)) { return }
         lockedAspect = Settings.adapt ? f.width / f.height : nil
         let c = panel.frame
         guard abs(f.width - c.width) > 1 || abs(f.height - c.height) > 1 || abs(f.minX - c.minX) > 1 || abs(f.minY - c.minY) > 1 else { return }
@@ -1262,7 +1494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         timer = nil
         guard !paused, playlist.count > 1 else { return }
         let t = Timer(timeInterval: Settings.interval, repeats: true) { [weak self] _ in
-            guard let self, self.isVisibleNow, !self.menuOpen else { return }
+            guard let self, self.isVisibleNow, !self.menuOpen, !self.resizing else { return }
             if Date().timeIntervalSince(self.lastRefresh) > 6 * 3600 { self.refreshSource() }
             self.step(1)
         }
