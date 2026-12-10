@@ -36,6 +36,7 @@ Just a frame on the desktop that behaves like a real one.
 **On hover**
 - The place and date ("Lisboa · June 2023"), found from the photo's location. Long place names move onto their own line instead of being cut off.
 - Previous, pause and next buttons.
+- **Show in Photos** (or Show in Finder) from the right-click menu opens the photo right where it lives, among the shots taken around it, and holds it on the frame while you look. Delete it there and the frame simply moves on.
 - ♥ adds the photo to your Favorites (in Photos, or as a Finder tag for folder photos).
 - 🗑 deletes a photo you don't want. It is built to be hard to trigger by accident:
   - The button sits apart from the navigation buttons.

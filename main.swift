@@ -244,6 +244,13 @@ final class Playlist {
 
     func reshuffle() { rebuild(avoid: currentIndex) }
 
+    /// Were photos added to or removed from the current Photos selection?
+    func membershipChanged(in change: PHChange) -> Bool {
+        guard let assets, let d = change.changeDetails(for: assets) else { return false }
+        if !d.hasIncrementalChanges { return true }
+        return (d.removedIndexes?.count ?? 0) > 0 || (d.insertedIndexes?.count ?? 0) > 0
+    }
+
     func next() -> Item? {
         guard count > 0 else { return nil }
         idx += 1
@@ -896,7 +903,7 @@ final class FramePanel: NSPanel {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, PHPhotoLibraryChangeObserver {
     var panel: FramePanel!
     var frameView: FrameView!
     var statusItem: NSStatusItem?
@@ -1273,6 +1280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             ensurePhotosAccess { [weak self] ok in
                 guard let self, id == self.loadID else { return }
                 guard ok else { Settings.source = "folders"; self.reload(); return }
+                self.observeLibrary()
                 self.playlist.setAssets(Playlist.fetch(source: src))
                 self.afterLoad()
             }
@@ -1350,6 +1358,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             }
             done(false)
         }
+    }
+
+    private var observingLibrary = false
+    func observeLibrary() {
+        guard !observingLibrary else { return }
+        observingLibrary = true
+        PHPhotoLibrary.shared().register(self)
     }
 
     func cancelPhotoRequest() {
@@ -1630,11 +1645,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func moveToTrash(_ item: Item) {
         switch item {
         case .asset(let asset):
+            deletingID = asset.localIdentifier
             PHPhotoLibrary.shared().performChanges({
                 PHAssetChangeRequest.deleteAssets([asset] as NSArray)
             }) { [weak self] ok, error in
                 DispatchQueue.main.async {
                     guard let self else { return }
+                    self.deletingID = nil
                     if ok { self.afterDelete() }
                     else if let e = error as NSError?, e.code != 3072 /* user cancelled macOS's own prompt */ {
                         self.showError("Couldn't delete the photo", e)
@@ -1758,7 +1775,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 }
             }
         }
-        if case .file? = shownItem { item("Show in Finder", "magnifyingglass", #selector(reveal), to: menu) }
+        switch shownItem {
+        case .file?: item("Show in Finder", "magnifyingglass", #selector(reveal), to: menu)
+        case .asset?: item("Show in Photos", "photo", #selector(showInPhotos), to: menu)
+        case nil: break
+        }
         if shownItem != nil { item("Delete Photo…", "trash", #selector(confirmDelete), to: menu) }
 
         // Slideshow
@@ -1814,8 +1835,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func pauseAction() { togglePause() }
     func togglePause() { paused.toggle(); frameView.setPaused(paused); restartTimer() }
     @objc func resetPosition() { placeDefault(); saveFrameNow() }
+    /// Keep this photo on the frame while you look at it elsewhere (Play on the frame resumes).
+    func holdForLookup() {
+        if !paused { togglePause() }
+    }
+
+    /// Opens Photos right at the photo on the frame, so you can see it among the shots around it.
+    @objc func showInPhotos() {
+        guard case .asset(let asset)? = shownItem else { return }
+        holdForLookup()
+        let id = asset.localIdentifier.replacingOccurrences(of: "\"", with: "")
+        let script = """
+        tell application "Photos"
+            activate
+            spotlight media item id "\(id)"
+        end tell
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        let err = Pipe()
+        p.standardError = err
+        p.terminationHandler = { [weak self] proc in
+            let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            guard proc.terminationStatus != 0 else { return }
+            DispatchQueue.main.async { self?.showInPhotosFailed(msg) }
+        }
+        do { try p.run() } catch { showInPhotosFailed(error.localizedDescription) }
+    }
+
+    private func showInPhotosFailed(_ msg: String) {
+        if msg.contains("-1743") {   // the user said no to "Photo Frame wants to control Photos"
+            let a = NSAlert()
+            a.messageText = "Photo Frame needs permission to open Photos"
+            a.informativeText = "Allow Photo Frame under Automation → Photos in System Settings, then try again."
+            a.addButton(withTitle: "Open System Settings")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn,
+               let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                NSWorkspace.shared.open(u)
+            }
+        } else {
+            // couldn't jump to the exact photo (e.g. it lives in a shared album): at least open Photos
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Photos.app"))
+        }
+    }
+
+    // MARK: Changes made in Photos itself
+
+    private var libraryChangeWork: DispatchWorkItem?
+    /// The photo this app is deleting right now (its own completion handler moves on, not the observer).
+    var deletingID: String?
+
+    /// Deleted or favorited the photo in Photos? The frame follows along.
+    /// Only real changes count: iCloud's constant background syncing doesn't reshuffle anything.
+    func photoLibraryDidChange(_ change: PHChange) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, Settings.source.hasPrefix("photos") else { return }
+            if case .asset(let a)? = self.shownItem, let d = change.changeDetails(for: a) {
+                if d.objectWasDeleted {
+                    if a.localIdentifier != self.deletingID { self.afterDelete() }   // deleted in Photos: move on
+                    return
+                }
+                if let after = d.objectAfterChanges, var info = self.shownInfo, info.isFavorite != after.isFavorite {
+                    info.isFavorite = after.isFavorite
+                    self.shownInfo = info
+                    self.frameView.setFavorite(after.isFavorite)
+                }
+            }
+            guard self.playlist.membershipChanged(in: change) else { return }
+            self.libraryChangeWork?.cancel()
+            let w = DispatchWorkItem { [weak self] in self?.refreshSource() }
+            self.libraryChangeWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: w)   // let bursts settle
+        }
+    }
+
     @objc func reveal() {
-        if case .file(let p)? = shownItem { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+        if case .file(let p)? = shownItem {
+            holdForLookup()
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)])
+        }
     }
     @objc func selectSource(_ s: NSMenuItem) {
         guard let v = s.representedObject as? String else { return }

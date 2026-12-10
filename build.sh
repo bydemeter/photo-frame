@@ -55,6 +55,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
 <key>NSPhotoLibraryUsageDescription</key><string>Photo Frame shows photos from your library on your desktop. It only changes your library when you favorite or delete a photo yourself.</string>
+<key>NSAppleEventsUsageDescription</key><string>Photo Frame opens Photos at the photo on your frame when you choose Show in Photos.</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
