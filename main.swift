@@ -198,6 +198,7 @@ final class Playlist {
                 if let col = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject {
                     return PHAsset.fetchAssets(in: col, options: options())
                 }
+                Settings.source = "photos"   // the album is gone: the whole library, and the menu says so
             }
             return PHAsset.fetchAssets(with: options())   // whole library (also the fallback if an album was deleted)
         }
@@ -390,8 +391,16 @@ final class HoverOverlay: NSView {
     }
 
     func setCaption(_ first: String?, _ second: String?) {
-        line1.stringValue = first ?? ""
-        line2.stringValue = second ?? ""
+        let a = first ?? "", b = second ?? ""
+        guard a != line1.stringValue || b != line2.stringValue else { return }
+        if alphaValue > 0.05 {                 // visible: soft swap instead of a jump
+            for l in [line1, line2] {
+                let t = CATransition(); t.type = .fade; t.duration = 0.2
+                l.layer?.add(t, forKey: "text")
+            }
+        }
+        line1.stringValue = a
+        line2.stringValue = b
         needsLayout = true
     }
 
@@ -416,9 +425,9 @@ final class HoverOverlay: NSView {
         if onOwnRow {
             while widest() > fullWidth && size > 9 { size -= 0.5; fonts(size) }
         }
-        // still too long even at the smallest size: keep the date, drop the place
-        if widest() > fullWidth, lines.count == 2 { line1.stringValue = "" }
-        let shown = [line1, line2].filter { !$0.stringValue.isEmpty }
+        // still too long even at the smallest size: hide the place (kept, so it returns if the frame grows)
+        let dropPlace = widest() > fullWidth && lines.count == 2
+        let shown: [NSTextField] = [line1, line2].filter { !$0.stringValue.isEmpty && !(dropPlace && $0 === line1) }
         onOwnRow = onOwnRow || shown.count == 0
 
         let heights = shown.map { $0.intrinsicContentSize.height }
@@ -429,7 +438,7 @@ final class HoverOverlay: NSView {
             y -= h
             l.frame = NSRect(x: left, y: y, width: onOwnRow ? fullWidth : besideWidth, height: h)
         }
-        line1.isHidden = line1.stringValue.isEmpty
+        line1.isHidden = line1.stringValue.isEmpty || dropPlace
         line2.isHidden = line2.stringValue.isEmpty
         // taller shade when the caption sits above the buttons, so the text stays readable
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -603,7 +612,8 @@ final class FrameView: NSView {
         setZone(zone(at: convert(event.locationInWindow, from: nil)))
     }
 
-    func clearResizeZone() { setZone([]) }
+    /// Only touches the cursor if this frame set a resize cursor — never another app's cursor.
+    func clearResizeZone() { if !resizeZone.isEmpty { setZone([]) } }
 
     func beginResize(_ edge: ResizeEdge) {
         setZone(edge)
@@ -680,7 +690,8 @@ final class FrameView: NSView {
     ]
 
     /// New photo: dissolve over the old one, then let it drift slowly.
-    func show(_ image: CGImage, drift: Bool, driftDuration: Double) {
+    func show(_ image: CGImage, drift: Bool, driftDuration: Double, photoSize: CGSize? = nil) {
+        let wasEmpty = !label.isHidden
         label.isHidden = true
         let incoming = layersAB[1 - active], outgoing = layersAB[active]
         active = 1 - active
@@ -688,6 +699,11 @@ final class FrameView: NSView {
         let token = showToken
 
         CATransaction.begin(); CATransaction.setDisableActions(true)
+        // fast stepping: the photo being replaced may itself still be fading in — make it solid so the mat never shows through
+        if outgoing.animation(forKey: "fadeIn") != nil {
+            outgoing.removeAnimation(forKey: "fadeIn")
+            outgoing.opacity = 1
+        }
         incoming.removeAllAnimations()
         incoming.transform = CATransform3DIdentity
         incoming.contents = image
@@ -698,11 +714,12 @@ final class FrameView: NSView {
 
         let ease = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1)
         let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0; fade.toValue = 1; fade.duration = 0.9; fade.timingFunction = ease
+        fade.fromValue = 0; fade.toValue = 1; fade.duration = 0.8; fade.timingFunction = ease
         incoming.add(fade, forKey: "fadeIn")
 
         if drift {
-            let w = photoView.bounds.width, h = photoView.bounds.height
+            // the size the photo will have once the frame has reshaped, so the drift never reveals an edge
+            let w = photoSize?.width ?? photoView.bounds.width, h = photoSize?.height ?? photoView.bounds.height
             let s: CGFloat = 1.07
             let dx = CGFloat.random(in: -1...1) * w * 0.025, dy = CGFloat.random(in: -1...1) * h * 0.025
             let zoomed = CATransform3DConcat(CATransform3DMakeScale(s, s, 1), CATransform3DMakeTranslation(dx, dy, 0))
@@ -719,7 +736,9 @@ final class FrameView: NSView {
         }
 
         // once the new photo is fully in, fade away the old one (matters in Fit mode) and free its memory
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+        if wasEmpty { setHover(hovering) }   // pointer already on the frame when the first photo arrives
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             guard let self, token == self.showToken else { return }
             let out = CABasicAnimation(keyPath: "opacity")
             out.fromValue = 1; out.toValue = 0; out.duration = 0.35
@@ -753,11 +772,24 @@ final class FrameView: NSView {
         CATransaction.commit()
     }
 
-    /// Same photo, sharper decode (after a resize): swap pixels without any visible transition.
+    /// Same photo, new decode (sharper after a resize, or Fill ↔ Whole Photo): a quick soft dissolve.
     func replace(_ image: CGImage) {
+        let l = layersAB[active]
+        let t = CATransition()
+        t.type = .fade
+        t.duration = 0.25
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        layersAB[active].contents = image
+        l.add(t, forKey: "replace")
+        l.contents = image
         CATransaction.commit()
+    }
+
+    /// Re-check whether the pointer is over the frame (after it moved/reshaped under a still pointer).
+    func syncHover() {
+        guard let w = window else { return }
+        let inside = bounds.contains(convert(w.mouseLocationOutsideOfEventStream, from: nil))
+        if inside != hovering { setHover(inside) }
+        if !inside { clearResizeZone() }
     }
 
     func showEmpty(_ text: String? = nil) {
@@ -921,7 +953,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var saveWork: DispatchWorkItem?
     var lockedAspect: CGFloat?           // window w/h; enforced only during manual resizing
     var baseArea: CGFloat = 114_000      // photo area (pt²) kept constant while the frame changes shape
-    var loadID = 0                       // ignores results of superseded scans
+    var loadID = 0                       // ignores results of superseded source switches
+    var refreshID = 0                    // ignores results of superseded quiet refreshes
+    var loading = false                  // a photo is being decoded/downloaded (the playlist already points at it)
+    var loadingDir = 0                   // ...reached by stepping this way
     var lastRefresh = Date()
     var revealed = false
 
@@ -975,7 +1010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.minSize = NSSize(width: 160, height: 120)
+        panel.minSize = NSSize(width: 200, height: 140)   // the hover controls always fit
         panel.acceptsMouseMovedEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.delegate = self
@@ -1007,7 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func restoreFrame() {
         if let str = Settings.frame {
             let r = NSRectFromString(str)
-            if r.width >= 160, r.height >= 120, isOnScreen(r) {
+            if r.width >= 120, r.height >= 90, isOnScreen(r) {
                 panel.setFrame(r, display: false)
                 return
             }
@@ -1038,6 +1073,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func windowDidMove(_ notification: Notification) { saveFrameSoon() }
 
+    /// Moved to a display with a different pixel density: decode the photo again so it stays sharp.
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        frameView.needsLayout = true
+        step(0, reshape: false)
+    }
+
     func windowDidResize(_ notification: Notification) {
         panel.invalidateShadow()
         saveFrameSoon()
@@ -1065,8 +1106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let minW = panel.minSize.width, minH = panel.minSize.height
         let horiz = z.contains(.left) || z.contains(.right), vert = z.contains(.top) || z.contains(.bottom)
         // room to grow before hitting the screen edge on the moving side(s)
-        let maxW = z.contains(.left) ? f0.maxX - vis.minX : z.contains(.right) ? vis.maxX - f0.minX : vis.width
-        let maxH = z.contains(.bottom) ? f0.maxY - vis.minY : z.contains(.top) ? vis.maxY - f0.minY : vis.height
+        let maxW0 = z.contains(.left) ? f0.maxX - vis.minX : z.contains(.right) ? vis.maxX - f0.minX : vis.width
+        let maxH0 = z.contains(.bottom) ? f0.maxY - vis.minY : z.contains(.top) ? vis.maxY - f0.minY : vis.height
+        // a frame that already pokes past the screen edge may keep its size (and never snaps below the minimum)
+        let maxW = max(maxW0, f0.width, minW), maxH = max(maxH0, f0.height, minH)
 
         let diag = f0.width * f0.width + f0.height * f0.height
         var last = f0
@@ -1131,7 +1174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             var pw = sqrt(baseArea * a), ph = sqrt(baseArea / a)
             let k = min(1, (vis.width * 0.9 - 2 * i) / pw, (vis.height * 0.9 - 2 * i) / ph)
             pw *= k; ph *= k
-            let W = max(pw + 2 * i, 160), H = max(ph + 2 * i, 120)
+            let W = max(pw + 2 * i, panel.minSize.width), H = max(ph + 2 * i, panel.minSize.height)
             f = NSRect(x: f.midX - W / 2, y: f.midY - H / 2, width: W, height: H)
             f.origin.x = min(max(f.origin.x, vis.minX), vis.maxX - W)
             f.origin.y = min(max(f.origin.y, vis.minY), vis.maxY - H)
@@ -1148,10 +1191,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let c = panel.frame
         guard abs(f.width - c.width) > 1 || abs(f.height - c.height) > 1 || abs(f.minX - c.minX) > 1 || abs(f.minY - c.minY) > 1 else { return }
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.75
+            ctx.duration = 0.8                                                              // same length as the crossfade
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.9, 0.2, 1)   // gentle ease-out, like system windows
             ctx.allowsImplicitAnimation = true
             panel.animator().setFrame(f, display: true)
+        } completionHandler: { [weak self] in
+            self?.frameView.syncHover()   // the frame moved under a still pointer
         }
     }
 
@@ -1271,7 +1316,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func reload() {
         generation += 1
+        loading = false
         loadID += 1
+        refreshID += 1                   // a quiet refresh still in flight belongs to the old source
+        libraryChangeWork?.cancel()
         let id = loadID
         cancelPhotoRequest()
         lastRefresh = Date()
@@ -1295,30 +1343,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     /// Quietly picks up photos that were added or deleted, without interrupting the slideshow.
     func refreshSource() {
-        loadID += 1
-        let id = loadID
+        refreshID += 1
+        let rid = refreshID, lid = loadID
         lastRefresh = Date()
-        let wasEmpty = playlist.count == 0
         let src = Settings.source
+        let apply: () -> Void = { [weak self] in
+            guard let self else { return }
+            let wasEmpty = self.shownItem == nil && !self.loading
+            let wasSmall = self.timerIsRescan
+            if wasEmpty, self.playlist.count > 0 { self.step(1) }
+            if self.playlist.count == 0 { self.showEmptyState() }
+            // 0–1 photos ⇄ a real slideshow: switch between the slow rescan and the slideshow timer
+            if wasSmall != (self.playlist.count <= 1) || self.timer == nil { self.restartTimer() }
+        }
         if src.hasPrefix("photos") {
             let st = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             guard st == .authorized || st == .limited else { return }
             playlist.setAssets(Playlist.fetch(source: src))
-            if wasEmpty, playlist.count > 0 { step(1) }
-            if playlist.count == 0 { showEmptyState() }
-            restartTimerIfNeeded()
+            apply()
         } else {
             Playlist.scan(Settings.folders) { [weak self] files in
-                guard let self, id == self.loadID else { return }
+                guard let self, rid == self.refreshID, lid == self.loadID, src == Settings.source else { return }
                 self.playlist.setFiles(files)
-                if wasEmpty, self.playlist.count > 0 { self.step(1) }
-                if self.playlist.count == 0 { self.showEmptyState() }
-                self.restartTimerIfNeeded()
+                apply()
             }
         }
     }
-
-    func restartTimerIfNeeded() { if timer == nil { restartTimer() } }
 
     func afterLoad() {
         if playlist.count == 0 {
@@ -1383,6 +1433,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         case 1...: item = playlist.next()
         default: item = playlist.prev()
         }
+        // a redisplay while the next photo is still on its way would show that photo without a transition:
+        // let the pending load finish instead (it already uses the latest size and style)
+        if dir == 0 && loading { return }
         guard let item else {
             if playlist.count == 0 { showEmptyState() }
             return
@@ -1394,19 +1447,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let reshape = reshape ?? (dir != 0)
         let fill = Settings.fill
 
+        loading = true
+        loadingDir = dir
         let deliver: (CGImage?, NSRect, PhotoInfo) -> Void = { [weak self] img, frame, info in
             guard let self, gen == self.generation else { return }
+            self.loading = false
             if let img {
                 var frame = frame
                 if reshape, Settings.adapt, img.height > 0 {   // edited/cropped photos: trust the real pixels
                     frame = self.layout(for: CGFloat(img.width) / CGFloat(img.height), reshape: true).frame
+                } else if !(reshape && Settings.adapt) {
+                    frame = self.panel.frame                     // never pull the frame back to where it was when loading began
                 }
                 self.applyFrame(frame)
                 if dir == 0 {
                     self.frameView.replace(img)
                 } else {
                     self.lastChange = Date()
-                    self.frameView.show(img, drift: Settings.drift && Settings.fill, driftDuration: min(max(Settings.interval + 1, 10), 45))
+                    let i = self.frameView.inset
+                    self.frameView.show(img, drift: Settings.drift && Settings.fill,
+                                        driftDuration: min(max(Settings.interval + 1, 10), 45),
+                                        photoSize: frame.insetBy(dx: i, dy: i).size)
                 }
                 self.shownItem = item
                 self.shownInfo = info
@@ -1454,10 +1515,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    /// true while the timer only looks for new photos (nothing to cycle through yet)
+    var timerIsRescan = false
+
     func restartTimer() {
         timer?.invalidate()
         timer = nil
-        guard !paused, playlist.count > 1 else { return }
+        timerIsRescan = false
+        if playlist.count <= 1 {
+            // nothing to cycle: look for newly added photos once a minute instead
+            let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.refreshSource() }
+            t.tolerance = 15
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+            timerIsRescan = true
+            return
+        }
+        guard !paused else { return }
         let t = Timer(timeInterval: Settings.interval, repeats: true) { [weak self] _ in
             guard let self, self.isVisibleNow, !self.menuOpen, !self.resizing else { return }
             if Date().timeIntervalSince(self.lastRefresh) > 6 * 3600 { self.refreshSource() }
@@ -1608,8 +1682,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func confirmDelete() {
         guard let item = shownItem else { return }          // pin the exact photo that's on screen right now
         let thumb = frameView.currentImage
-        generation += 1                                     // drop any photo still loading, so nothing changes behind the question
-        cancelPhotoRequest()
+        if loading {                                        // drop the photo still loading, so nothing changes behind the question
+            generation += 1
+            cancelPhotoRequest()
+            loading = false
+            if loadingDir > 0 { _ = playlist.prev() }      // ...and put it back in line, so it isn't skipped
+            if loadingDir < 0 { _ = playlist.next() }      // (a redisplay didn't move the playlist at all)
+        }
 
         // freeze the slideshow while the question is open
         let wasPaused = paused
@@ -1637,12 +1716,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         NSApp.activate(ignoringOtherApps: true)
         let answer = a.runModal()
 
-        if !wasPaused { paused = false; restartTimer() }
-        guard answer == .alertSecondButtonReturn else { return }
-        moveToTrash(item)
+        let resume = { [weak self] in
+            guard let self, !wasPaused else { return }
+            self.paused = false
+            self.restartTimer()
+        }
+        guard answer == .alertSecondButtonReturn else { resume(); return }
+        moveToTrash(item, then: resume)                     // the slideshow waits until the delete is done
     }
 
-    private func moveToTrash(_ item: Item) {
+    private func moveToTrash(_ item: Item, then done: @escaping () -> Void = {}) {
         switch item {
         case .asset(let asset):
             deletingID = asset.localIdentifier
@@ -1652,27 +1735,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.deletingID = nil
-                    if ok { self.afterDelete() }
+                    if ok { self.afterDelete(item) }
                     else if let e = error as NSError?, e.code != 3072 /* user cancelled macOS's own prompt */ {
                         self.showError("Couldn't delete the photo", e)
                     }
+                    done()
                 }
             }
         case .file(let path):
             do {
                 try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)   // Trash, never permanent
-                afterDelete()
+                afterDelete(item)
             } catch {
                 showError("Couldn't move the photo to the Trash", error)
             }
+            done()
         }
     }
 
-    private func afterDelete() {
-        shownItem = nil
-        shownInfo = nil
-        step(1)
+    /// The deleted photo leaves the frame — unless the frame already moved on, then nothing is skipped.
+    private func afterDelete(_ deleted: Item) {
+        if isShown(deleted) {
+            shownItem = nil
+            shownInfo = nil
+            step(1)
+        }
         refreshSource()
+    }
+
+    private func isShown(_ item: Item) -> Bool {
+        switch (shownItem, item) {
+        case (.asset(let a)?, .asset(let b)): return a.localIdentifier == b.localIdentifier
+        case (.file(let a)?, .file(let b)): return a == b
+        default: return false
+        }
     }
 
     // MARK: Menu
@@ -1735,6 +1831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func menuWillOpen(_ menu: NSMenu) { menuOpen = true }
     func menuDidClose(_ menu: NSMenu) {
         menuOpen = false
+        frameView.syncHover()
         // if a change was due while the menu was open, catch up a moment after it closes
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refreshIfStale() }
     }
@@ -1895,7 +1992,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard let self, Settings.source.hasPrefix("photos") else { return }
             if case .asset(let a)? = self.shownItem, let d = change.changeDetails(for: a) {
                 if d.objectWasDeleted {
-                    if a.localIdentifier != self.deletingID { self.afterDelete() }   // deleted in Photos: move on
+                    if a.localIdentifier != self.deletingID { self.afterDelete(.asset(a)) }   // deleted in Photos: move on
                     return
                 }
                 if let after = d.objectAfterChanges, var info = self.shownInfo, info.isFavorite != after.isFavorite {
